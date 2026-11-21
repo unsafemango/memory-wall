@@ -42,7 +42,15 @@ func main() {
 		siteURL = "http://localhost:3000"
 	}
 
-	db, err := pgxpool.New(ctx, dbURL)
+	poolConfig, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		fatal("DATABASE_URL", "error", err)
+	}
+	// Close connections soon after they go quiet. Neon only lets a database
+	// sleep, and stop counting compute time, once nothing is connected.
+	poolConfig.MaxConnIdleTime = time.Minute
+	poolConfig.HealthCheckPeriod = 30 * time.Second
+	db, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
 		fatal("connect to database", "error", err)
 	}
@@ -86,6 +94,10 @@ func main() {
 	hub := live.NewHub()
 	go live.Listen(ctx, db, hub, logger)
 
+	// The job worker runs alongside the HTTP server for the life of the program.
+	worker := jobs.NewWorker(jobs.NewStore(db), logger)
+	worker.Handle(store.JobProcessVideo, jobs.NewVideoProcessor(files, store.NewMediaStore(db)).Handle)
+	worker.Handle(store.JobNotifyMemories, jobs.NewMemoryNotifier(mailer, store.NewSubmissionStore(db), siteURL).Handle)
 	server := httpapi.NewServer(httpapi.Deps{
 		Organizers:  store.NewOrganizerStore(db),
 		Sessions:    store.NewSessionStore(db),
@@ -100,12 +112,9 @@ func main() {
 		LinkSealer:  linkSealer,
 		Hub:         hub,
 		Mailer:      mailer,
+		JobsQueued:  worker.Wake,
 	})
 
-	// The job worker runs alongside the HTTP server for the life of the program.
-	worker := jobs.NewWorker(jobs.NewStore(db), logger)
-	worker.Handle(store.JobProcessVideo, jobs.NewVideoProcessor(files, store.NewMediaStore(db)).Handle)
-	worker.Handle(store.JobNotifyMemories, jobs.NewMemoryNotifier(mailer, store.NewSubmissionStore(db), siteURL).Handle)
 	workerDone := make(chan struct{})
 	go func() {
 		worker.Run(ctx)

@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -120,6 +121,10 @@ func TestListenerDeliversDatabaseChanges(t *testing.T) {
 	for _, w := range want {
 		select {
 		case got := <-changes:
+			if got.Op == "RESYNC" {
+				// Sent when the listener connects, telling pages to reload.
+				got = <-changes
+			}
 			if got != w {
 				t.Fatalf("got %+v, want %+v", got, w)
 			}
@@ -127,4 +132,84 @@ func TestListenerDeliversDatabaseChanges(t *testing.T) {
 			t.Fatalf("timed out waiting for %+v", w)
 		}
 	}
+}
+
+// TestListenerOnlyConnectsWhileWatched checks the listener holds no database
+// connection while no page is open, so the database can sleep.
+func TestListenerOnlyConnectsWhileWatched(t *testing.T) {
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		t.Skip("DATABASE_URL not set, skipping database test")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	config, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := "live-idle-test-" + strconv.Itoa(os.Getpid())
+	config.ConnConfig.RuntimeParams["application_name"] = app
+	db, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(db.Close)
+	checker, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(checker.Close)
+
+	listening := func() int {
+		t.Helper()
+		var n int
+		err := checker.QueryRow(ctx,
+			`SELECT count(*) FROM pg_stat_activity WHERE application_name = $1 AND query LIKE 'LISTEN%'`, app,
+		).Scan(&n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	waitFor := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for listening() != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("listening connections = %d, want %d", listening(), want)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+
+	old := idleGrace
+	idleGrace = 300 * time.Millisecond
+	t.Cleanup(func() { idleGrace = old })
+
+	hub := NewHub()
+	go Listen(ctx, db, hub, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	time.Sleep(300 * time.Millisecond)
+	waitFor(0)
+
+	changes, stop := hub.Subscribe("some-event")
+	waitFor(1)
+	select {
+	case c := <-changes:
+		if c.Op != "RESYNC" {
+			t.Fatalf("first message = %+v, want RESYNC", c)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("pages weren't told to reload when the listener connected")
+	}
+
+	stop()
+	stop() // calling it twice must not count twice
+	waitFor(0)
+
+	// And it comes back for the next page.
+	_, stop = hub.Subscribe("some-event")
+	defer stop()
+	waitFor(1)
 }

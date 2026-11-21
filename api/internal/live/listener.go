@@ -12,28 +12,77 @@ import (
 // Channel is the Postgres notification channel the triggers send on.
 const Channel = "memory_wall_changes"
 
-// Listen holds one database connection that LISTENs for changes and
-// publishes them to the hub, until ctx is cancelled. If the connection
-// drops it reconnects, then tells every page to reload in case it missed
-// something in between.
+// idleGrace is how long the listener keeps its connection after the last
+// page closes, so someone moving between pages doesn't reconnect each time.
+var idleGrace = time.Minute
+
+// Listen passes database change notifications to the hub until ctx is
+// cancelled. It only holds a connection while a page is open, so when nobody
+// is watching Neon can let the database sleep. If the connection drops it
+// reconnects.
+//
+// Each time it starts listening, every page is told to reload, since a change
+// could have happened between a page loading and the listener connecting.
 func Listen(ctx context.Context, db *pgxpool.Pool, hub *Hub, logger *slog.Logger) {
-	reconnecting := false
 	for ctx.Err() == nil {
-		err := listenOnce(ctx, db, hub, logger, func() {
-			if reconnecting {
-				hub.publishAll("RESYNC")
-				logger.Info("change listener reconnected")
+		if !hub.watched() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-hub.activity:
+				continue
 			}
-		})
+		}
+
+		listenCtx, stop := context.WithCancel(ctx)
+		go stopWhenUnwatched(listenCtx, stop, hub)
+		err := listenOnce(listenCtx, db, hub, logger, func() { hub.publishAll("RESYNC") })
+		idle := listenCtx.Err() != nil
+		stop()
+
 		if ctx.Err() != nil {
 			return
 		}
+		if idle {
+			logger.Info("change listener paused, no pages open")
+			continue
+		}
 		logger.Error("change listener stopped, retrying", "error", err)
-		reconnecting = true
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// stopWhenUnwatched calls stop once no page has been subscribed for idleGrace.
+func stopWhenUnwatched(ctx context.Context, stop context.CancelFunc, hub *Hub) {
+	var grace <-chan time.Time
+	var timer *time.Timer
+	for {
+		if hub.watched() {
+			if timer != nil {
+				timer.Stop()
+				timer, grace = nil, nil
+			}
+		} else if timer == nil {
+			timer = time.NewTimer(idleGrace)
+			grace = timer.C
+		}
+		select {
+		case <-ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
+			return
+		case <-hub.activity:
+		case <-grace:
+			if !hub.watched() {
+				stop()
+				return
+			}
+			timer, grace = nil, nil
 		}
 	}
 }
@@ -43,7 +92,12 @@ func listenOnce(ctx context.Context, db *pgxpool.Pool, hub *Hub, logger *slog.Lo
 	if err != nil {
 		return err
 	}
-	defer conn.Release()
+	// The connection is closed rather than handed back, so a pooled
+	// connection is never left listening.
+	defer func() {
+		conn.Conn().Close(context.Background())
+		conn.Release()
+	}()
 
 	if _, err := conn.Exec(ctx, "LISTEN "+Channel); err != nil {
 		return err

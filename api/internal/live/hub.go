@@ -27,12 +27,31 @@ func (c Change) Public() bool {
 
 // Hub fans changes out to subscribers, grouped by event.
 type Hub struct {
-	mu   sync.Mutex
-	subs map[string]map[chan Change]struct{}
+	mu    sync.Mutex
+	subs  map[string]map[chan Change]struct{}
+	count int
+	// activity gets a signal whenever the hub goes from no subscribers to
+	// some, or back, so the listener knows when to connect.
+	activity chan struct{}
 }
 
 func NewHub() *Hub {
-	return &Hub{subs: map[string]map[chan Change]struct{}{}}
+	return &Hub{subs: map[string]map[chan Change]struct{}{}, activity: make(chan struct{}, 1)}
+}
+
+// watched reports whether any page is subscribed right now.
+func (h *Hub) watched() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.count > 0
+}
+
+// signal notes a change in whether the hub is watched. Called with h.mu held.
+func (h *Hub) signal() {
+	select {
+	case h.activity <- struct{}{}:
+	default:
+	}
 }
 
 // Subscribe returns a channel of changes for one event, and a function to
@@ -47,15 +66,26 @@ func (h *Hub) Subscribe(eventID string) (<-chan Change, func()) {
 		h.subs[eventID] = map[chan Change]struct{}{}
 	}
 	h.subs[eventID][ch] = struct{}{}
+	h.count++
+	if h.count == 1 {
+		h.signal()
+	}
 	h.mu.Unlock()
 
+	var once sync.Once
 	return ch, func() {
-		h.mu.Lock()
-		delete(h.subs[eventID], ch)
-		if len(h.subs[eventID]) == 0 {
-			delete(h.subs, eventID)
-		}
-		h.mu.Unlock()
+		once.Do(func() {
+			h.mu.Lock()
+			delete(h.subs[eventID], ch)
+			if len(h.subs[eventID]) == 0 {
+				delete(h.subs, eventID)
+			}
+			h.count--
+			if h.count == 0 {
+				h.signal()
+			}
+			h.mu.Unlock()
+		})
 	}
 }
 
