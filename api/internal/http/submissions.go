@@ -130,6 +130,11 @@ func (s *Server) saveSubmission(w http.ResponseWriter, r *http.Request, sub stor
 		return
 	}
 
+	// Saving a memory queues its notification email and any video jobs.
+	if s.jobsQueued != nil {
+		s.jobsQueued()
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(map[string]string{"id": id})

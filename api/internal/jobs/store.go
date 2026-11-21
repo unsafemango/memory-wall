@@ -85,6 +85,13 @@ func (s *Store) markFailed(ctx context.Context, j *Job, jobErr error) error {
 	return err
 }
 
+// nextRunAt returns when the next waiting job is due, or nil if none is.
+func (s *Store) nextRunAt(ctx context.Context) (*time.Time, error) {
+	var next *time.Time
+	err := s.db.QueryRow(ctx, `SELECT min(run_at) FROM jobs WHERE status = 'pending'`).Scan(&next)
+	return next, err
+}
+
 // resetStuck puts jobs left running by a crashed or restarted worker back in
 // the queue.
 func (s *Store) resetStuck(ctx context.Context) error {

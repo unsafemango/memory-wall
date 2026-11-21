@@ -10,16 +10,35 @@ import (
 // Handler runs one job. A returned error means the job is retried later.
 type Handler func(ctx context.Context, payload []byte) error
 
-// Worker polls the jobs table and runs each job with its type's handler.
+// Worker runs queued jobs with their type's handler. It doesn't poll: it
+// looks for work when Wake is called and when a waiting job comes due, so a
+// quiet app sends the database no queries and Neon can let it sleep.
+//
+// This relies on jobs being queued by the same process that runs the worker,
+// which holds while the API runs on one machine.
 type Worker struct {
 	store    *Store
 	handlers map[string]Handler
 	logger   *slog.Logger
+	wake     chan struct{}
 }
 
 func NewWorker(store *Store, logger *slog.Logger) *Worker {
-	return &Worker{store: store, handlers: map[string]Handler{}, logger: logger}
+	return &Worker{store: store, handlers: map[string]Handler{}, logger: logger, wake: make(chan struct{}, 1)}
 }
+
+// Wake tells the worker a job was queued. It never blocks, and calls that
+// arrive while the worker is busy still lead to one more look.
+func (w *Worker) Wake() {
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+// retryLookup is how long to wait before asking again when the database
+// couldn't say when the next job is due.
+const retryLookup = time.Minute
 
 func (w *Worker) Handle(jobType string, h Handler) {
 	w.handlers[jobType] = h
@@ -32,17 +51,39 @@ func (w *Worker) Run(ctx context.Context) {
 		w.logger.Error("reset stuck jobs", "error", err)
 	}
 
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-
 	for {
-		// Drain everything that's due before waiting for the next tick.
+		// Drain everything that's due, then sleep until the next job is.
 		for w.processNextJob(ctx) {
+		}
+
+		wait := time.Duration(-1)
+		next, err := w.store.nextRunAt(ctx)
+		switch {
+		case err != nil:
+			if ctx.Err() == nil {
+				w.logger.Error("find next job", "error", err)
+			}
+			wait = retryLookup
+		case next != nil:
+			wait = max(time.Until(*next), 0)
+		}
+
+		var due <-chan time.Time
+		var timer *time.Timer
+		if wait >= 0 {
+			timer = time.NewTimer(wait)
+			due = timer.C
 		}
 		select {
 		case <-ctx.Done():
+		case <-w.wake:
+		case <-due:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		if ctx.Err() != nil {
 			return
-		case <-ticker.C:
 		}
 	}
 }

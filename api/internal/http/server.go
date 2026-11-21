@@ -33,6 +33,7 @@ type Server struct {
 	sealer      *auth.Sealer
 	hub         *live.Hub
 	mailer      *email.Client
+	jobsQueued  func()
 	// streamsDone is closed on shutdown to end open live update streams.
 	streamsDone chan struct{}
 	stopOnce    sync.Once
@@ -64,6 +65,9 @@ type Deps struct {
 	Hub *live.Hub
 	// Mailer sends email. It may be nil, which turns email off.
 	Mailer *email.Client
+	// JobsQueued is called after a request queues background jobs, so the
+	// job worker looks for them right away. Optional.
+	JobsQueued func()
 }
 
 func NewServer(d Deps) *Server {
@@ -84,6 +88,7 @@ func NewServer(d Deps) *Server {
 		sealer:      d.LinkSealer,
 		hub:         d.Hub,
 		mailer:      d.Mailer,
+		jobsQueued:  d.JobsQueued,
 		streamsDone: make(chan struct{}),
 	}
 }
